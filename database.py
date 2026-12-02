@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sqlite3
 import requests
+import json
 
 API_KEY = os.getenv("STEAM_API_KEY")
 BASE_URL = "https://api.steampowered.com"
@@ -314,23 +315,52 @@ def sync_user_game(conn: sqlite3.Connection, steam_id: int, app_id: int) -> None
                     ),
                 )
 
+def playersGames(steam_id):
+    resp = requests.get(
+            f"{BASE_URL}/IPlayerService/GetOwnedGames/v1/",
+            params={
+                "key": API_KEY,
+                "steamid": str(steam_id),
+                "include_appinfo": 1,
+                "include_played_free_games": 1,
+            },
+            timeout=10,
+        )
+    resp.raise_for_status()
+    games = resp.json()["response"]["games"]
+    gameIDs = []
+    gameNames = []
+    for game in games:
+        gameNames.append(game["name"])
+        gameIDs.append(game["appid"])
+    return gameIDs, gameNames
 
-if __name__ == "__main__":
+def populateDatabaseForPlayer(playerID):
     if not API_KEY:
         raise RuntimeError("Set STEAM_API_KEY first.")
-
+    
     conn = get_connection()
-    try:
-        sync_user_game(conn, steam_id=76561198874317233, app_id=1426300)
-        row = conn.execute(
-            """
-            SELECT g.title, ul.playtime, ul.playtime_2weeks, ul.comp_percent, ul.last_played
-            FROM user_library ul
-            JOIN game g ON g.app_id = ul.app_id
-            WHERE ul.steam_id = ? AND ul.app_id = ?
-            """,
-            (76561198874317233, 1426300),
-        ).fetchone()
-        print("Stored row:", row)
-    finally:
-        conn.close()
+    playerGameIDs, _ = playersGames(playerID)
+    for gameID in playerGameIDs:
+        try:
+            sync_user_game(conn, steam_id=playerID, app_id=gameID)
+            row = conn.execute(
+                """
+                SELECT g.title, ul.playtime, ul.playtime_2weeks, ul.comp_percent, ul.last_played
+                FROM user_library ul
+                JOIN game g ON g.app_id = ul.app_id
+                WHERE ul.steam_id = ? AND ul.app_id = ?
+                """,
+                (playerID, gameID),
+            ).fetchone()
+            print("Stored row:", row)
+        except requests.RequestException as e:
+            print(f"error with appid {gameID}")
+    conn.close()
+
+if __name__ == "__main__":
+    IDs, names = playersGames(76561199073816440)
+    for game in zip(names,IDs):
+        if(game[1] in [1966720, 2868840]):
+            print(game[0])
+    #populateDatabaseForPlayer(76561199073816440)
