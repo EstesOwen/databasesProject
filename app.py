@@ -79,7 +79,7 @@ class LoginFrame(ttk.Frame):
 
 class LibraryWindow:
     
-    def __init__(self, root: tk.Tk, steam_id: int):
+    def __init__(self, root: tk.Tk, steam_id: int, on_back):
         self.root = root
         self.steam_id = steam_id
         self.games = load_games(steam_id)
@@ -89,8 +89,18 @@ class LibraryWindow:
         root.title("My Steam Library")
         root.geometry("700x500")
 
-        top = ttk.Frame(root, padding=8)
+        # Everything goes inside one frame, so it can all be removed at once
+        self.frame = ttk.Frame(root)
+        self.frame.pack(fill="both", expand=True)
+
+        top = ttk.Frame(self.frame, padding=8)
         top.pack(fill="x")
+
+        def go_back():
+            self.close()
+            on_back()
+
+        ttk.Button(top, text="Back", command=go_back).pack(side="left", padx=(0, 10))
         ttk.Label(top, text="Search:").pack(side="left")
         self.search = tk.StringVar()
         self.search.trace_add("write", lambda *_: self.show_games())
@@ -101,7 +111,7 @@ class LibraryWindow:
         self.count.pack(side="right")
 
         ttk.Style().configure("Treeview", rowheight=36)
-        body = ttk.Frame(root)
+        body = ttk.Frame(self.frame)
         body.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(body, columns=("title", "hours", "achievements"))
         self.tree.heading("#0", text="Icon")
@@ -128,6 +138,12 @@ class LibraryWindow:
                 self.pool.submit(self.download_icon, game["app_id"], game["image_icon"])
         self.add_downloaded_icons()
 
+
+    def close(self):
+        """Stop background work and remove the library from the window."""
+        self.root.after_cancel(self.after_id)
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.frame.destroy()
 
     def show_games(self):
         query = self.search.get().strip().lower()
@@ -177,7 +193,7 @@ class LibraryWindow:
         if game is None:
             return
 
-        popup = tk.Toplevel(self.root)
+        popup = tk.Toplevel(self.frame)  # closes along with the library
         popup.title(game["title"])
         popup.geometry("800x550")
 
@@ -240,16 +256,23 @@ class LibraryWindow:
             # A row can be missing if the search has filtered it out
             if self.tree.exists(str(app_id)):
                 self.tree.item(str(app_id), image=self.icons[app_id])
-        self.root.after(100, self.add_downloaded_icons)
+        self.after_id = self.root.after(100, self.add_downloaded_icons)
 
 
 if __name__ == "__main__":
     root = tk.Tk()
 
-    def show_library(steam_id):
-        login.destroy()
-        LibraryWindow(root, steam_id)
+    def show_login():
+        root.title("Steam Library Login")
 
-    login = LoginFrame(root, show_library)
-    login.pack()
+        def show_library(steam_id):
+            login.destroy()
+            LibraryWindow(root, steam_id, on_back=show_login)
+
+        login = LoginFrame(root, show_library)
+        login.pack()
+        login.entry.focus()
+
+    root.geometry("700x500")
+    show_login()
     root.mainloop()
