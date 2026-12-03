@@ -10,6 +10,9 @@ API_KEY = os.getenv("STEAM_API_KEY")
 BASE_URL = "https://api.steampowered.com"
 DB_PATH = Path(__file__).with_name("steam_library.db")
 
+if os.path.exists(DB_PATH):
+    os.remove(DB_PATH)
+
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
@@ -41,27 +44,8 @@ CREATE TABLE IF NOT EXISTS user_library (
     comp_percent    FLOAT,
     last_played     TIMESTAMP,
     PRIMARY KEY (steam_id, app_id),
-    FOREIGN KEY (steam_id) REFERENCES users (steam_id),
-    FOREIGN KEY (app_id)   REFERENCES game (app_id)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS dlc (
-    dlc_app_id      INTEGER     NOT NULL,
-    app_id          INTEGER     NOT NULL,
-    dlc_title       VARCHAR,
-    PRIMARY KEY (dlc_app_id),
-    FOREIGN KEY (dlc_app_id) REFERENCES game (app_id),
-    FOREIGN KEY (app_id)     REFERENCES game (app_id)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS hltb_game_stats (
-    app_id          INTEGER     NOT NULL,
-    hltb_api_key    VARCHAR,
-    main_story_hrs  FLOAT,
-    main_side_hrs   FLOAT,
-    comp_hrs        FLOAT,
-    PRIMARY KEY (app_id),
-    FOREIGN KEY (app_id) REFERENCES game (app_id)
+    FOREIGN KEY (steam_id) REFERENCES users (steam_id) ON DELETE CASCADE, 
+    FOREIGN KEY (app_id)   REFERENCES game (app_id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS achievement (
@@ -73,7 +57,7 @@ CREATE TABLE IF NOT EXISTS achievement (
     global_comp_percent FLOAT,
     image_icon          VARCHAR,
     PRIMARY KEY (app_id, achievement_id),
-    FOREIGN KEY (app_id) REFERENCES game (app_id)
+    FOREIGN KEY (app_id) REFERENCES game (app_id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS user_achievements (
@@ -83,14 +67,12 @@ CREATE TABLE IF NOT EXISTS user_achievements (
     unlocked        BOOLEAN     CHECK (unlocked IN (0, 1)),
     unlock_time     TIMESTAMP,
     PRIMARY KEY (steam_id, app_id, achievement_id),
-    FOREIGN KEY (steam_id, app_id)
-        REFERENCES user_library (steam_id, app_id),
-    FOREIGN KEY (app_id, achievement_id)
-        REFERENCES achievement (app_id, achievement_id)
+    FOREIGN KEY (steam_id, app_id) REFERENCES user_library (steam_id, app_id) ON DELETE CASCADE,
+    FOREIGN KEY (app_id, achievement_id) REFERENCES achievement (app_id, achievement_id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 
+
 CREATE INDEX IF NOT EXISTS idx_user_library_app_id ON user_library (app_id);
-CREATE INDEX IF NOT EXISTS idx_dlc_app_id ON dlc (app_id);
 CREATE INDEX IF NOT EXISTS idx_user_achievements_achievement
     ON user_achievements (app_id, achievement_id);
 """
@@ -177,16 +159,18 @@ def sync_user_game(conn: sqlite3.Connection, steam_id: int, app_id: int) -> None
     publishers = None
     release_date = None
     app_type = None
+<<<<<<< HEAD
+=======
     dlc_ids = None
+>>>>>>> cda945a5867f0763dfc4701fedd9a83f25b7604b
 
     if game_store_info:
         developers = ", ".join(game_store_info.get("developers", [])) or None
         publishers = ", ".join(game_store_info.get("publishers", [])) or None
         release_date = game_store_info.get("release_date", {}).get("date")
         app_type = game_store_info.get("type")
-        dlc_ids = game_store_info.get("dlc", [])
 
-    tags_list = fetch_store_genres_and_categories(app_id)
+    tags_list = fetch_popular_user_tags(app_id)
     tags_json = json.dumps(tags_list)  # e.g. '["Action", "Single-player"]' or '[]'
 
     schema_achs = fetch_game_schema_achievements(app_id)
@@ -366,11 +350,40 @@ def playersGames(steam_id):
         gameIDs.append(game["appid"])
     return gameIDs, gameNames
 
+def clear_db(conn: sqlite3.Connection) -> None:
+    with conn:
+        conn.execute(
+            """
+            DELETE FROM users;
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM game;
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM user_library;
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM achievement;
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM user_achievements;
+            """
+        )
+        
 def populateDatabaseForPlayer(playerID):
     if not API_KEY:
         raise RuntimeError("Set STEAM_API_KEY first.")
     
     conn = get_connection()
+    clear_db(conn)
     playerGameIDs, _ = playersGames(playerID)
     for gameID in playerGameIDs:
         try:
@@ -425,26 +438,29 @@ def fetch_store_app_details(app_id: int, country_code: str = "us", language: str
         return None
     return payload.get("data")
 
-def fetch_store_genres_and_categories(app_id: int) -> list[str]:
-    resp = requests.get(
-        "https://store.steampowered.com/api/appdetails",
-        params={"appids": int(app_id)},
-        timeout=10,
-    )
-    resp.raise_for_status()
-
-    payload = resp.json().get(str(int(app_id)), {})
-    if not payload.get("success"):
+def fetch_popular_user_tags(app_id: int, limit: int = 10) -> list[str]:
+    """Return popular user-defined tags for an app_id from SteamSpy."""
+    try:
+        resp = requests.get(
+            "https://steamspy.com/api.php",
+            params={"request": "appdetails", "appid": int(app_id)},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        tags_data = resp.json().get("tags", {})
+    except requests.RequestException:
         return []
 
-    data = payload.get("data", {})
-    genres = [g.get("description") for g in data.get("genres", []) if g.get("description")]
-    categories = [
-        c.get("description") for c in data.get("categories", []) if c.get("description")
-    ]
+    if not isinstance(tags_data, dict):
+        return []
 
-    # Combine without duplicates while preserving order
-    return list(dict.fromkeys(genres + categories))
+    # SteamSpy returns tags ordered by popularity; keep up to `limit` tags
+    return list(tags_data.keys())[:limit]
+
 
 if __name__ == "__main__":
+<<<<<<< HEAD
+    populateDatabaseForPlayer(76561198874317233)
+=======
     populateDatabaseForPlayer(76561199073816440)
+>>>>>>> cda945a5867f0763dfc4701fedd9a83f25b7604b
