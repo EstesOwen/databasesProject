@@ -153,7 +153,7 @@ def fetch_player_achievements(steam_id: int, app_id: int) -> list[dict]:
         params={"key": API_KEY, "steamid": str(steam_id), "appid": int(app_id)},
         timeout=10,
     )
-    if resp.status_code in (400, 403, 404):
+    if resp.status_code in (400, 403, 404, 500): # idek what a 500 error is
         return []
     resp.raise_for_status()
     playerstats = resp.json().get("playerstats", {})
@@ -380,7 +380,7 @@ def populateDatabaseForPlayer(playerID):
             ).fetchone()
             print("Stored row:", row)
         except requests.RequestException as e:
-            print(f"error with appid {gameID}")
+            print(f"error with appid {gameID}\nError: {e}")
     conn.close()
 
 def fetch_store_app_details(app_id: int, country_code: str = "us", language: str = "english") -> dict | None:
