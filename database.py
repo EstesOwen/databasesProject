@@ -393,6 +393,7 @@ def populateDatabaseForPlayer(playerID):
     for gameID in playerGameIDs:
         if(gameID in cachedGames):
             print(f"Skipping game {gameID}")
+            # add the game to the user's games
         else:
             try:
                 sync_user_game(conn, steam_id=playerID, app_id=gameID)
@@ -466,7 +467,26 @@ def fetch_popular_user_tags(app_id: int, limit: int = 10) -> list[str]:
     # SteamSpy returns tags ordered by popularity; keep up to `limit` tags
     return list(tags_data.keys())[:limit]
 
+def removeUserGame(steamID, appID):
+    conn = get_connection()
+    try:
+        with conn:
+            conn.execute(
+                """
+                DELETE FROM user_library
+                WHERE steam_id = ? AND app_id = ?
+                """,
+                (int(steamID), int(appID)),
+            )
+    finally:
+        conn.close()
+
 
 if __name__ == "__main__":
-    populateDatabaseForPlayer(76561198874317233)
-    #populateDatabaseForPlayer(76561199073816440)
+    # isaac's: 76561199234195086
+    #populateDatabaseForPlayer(76561198874317233)
+    conn = get_connection()
+    clear_db(conn)
+    conn.close()
+    populateDatabaseForPlayer(76561199234195086)
+    removeUserGame(76561199234195086, 730) # should delete CS2
