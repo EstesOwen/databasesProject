@@ -153,7 +153,7 @@ def fetch_player_achievements(steam_id: int, app_id: int) -> list[dict]:
         params={"key": API_KEY, "steamid": str(steam_id), "appid": int(app_id)},
         timeout=10,
     )
-    if resp.status_code in (400, 403, 404, 500): # idek what a 500 error is
+    if resp.status_code in (400, 403, 404, 500, 502): # idek what a 500 or a 502 error is
         return []
     resp.raise_for_status()
     playerstats = resp.json().get("playerstats", {})
@@ -172,6 +172,12 @@ def sync_user_game(conn: sqlite3.Connection, steam_id: int, app_id: int) -> None
     if not game_info:
         print(f"AppID {app_id} not found in owned games for {steam_id}.")
         return
+
+    developers = None
+    publishers = None
+    release_date = None
+    app_type = None
+    dlc_ids = None
 
     if game_store_info:
         developers = ", ".join(game_store_info.get("developers", [])) or None
@@ -383,16 +389,37 @@ def populateDatabaseForPlayer(playerID):
             print(f"error with appid {gameID}\nError: {e}")
     conn.close()
 
+def checkOneGame(playerID, gameID):
+    if not API_KEY:
+        raise RuntimeError("Set STEAM_API_KEY first.")
+    
+    conn = get_connection()
+    try:
+        sync_user_game(conn, steam_id=playerID, app_id=gameID)
+        row = conn.execute(
+            """
+            SELECT g.title, ul.playtime, ul.playtime_2weeks, ul.comp_percent, ul.last_played
+            FROM user_library ul
+            JOIN game g ON g.app_id = ul.app_id
+            WHERE ul.steam_id = ? AND ul.app_id = ?
+            """,
+            (playerID, gameID),
+        ).fetchone()
+        print("Stored row:", row)
+    except requests.RequestException as e:
+        print(f"error with appid {gameID}\nError: {e}")
+    conn.close()
+
 def fetch_store_app_details(app_id: int, country_code: str = "us", language: str = "english") -> dict | None:
     app_id = int(app_id)
-    resp = requests.get(
-        f"{STORE_BASE_URL}/appdetails",
-        params={"appids": app_id, "cc": country_code, "l": language},
-        timeout=10,
-    )
-
-    resp.raise_for_status()
-
+    try:
+        resp = requests.get(
+            f"{STORE_BASE_URL}/appdetails",
+            params={"appids": app_id, "cc": country_code, "l": language},
+            timeout=10,
+        )
+    except Exception:
+        return None
     payload = resp.json().get(str(app_id), {})
     if not payload.get("success"):
         return None
@@ -420,5 +447,4 @@ def fetch_store_genres_and_categories(app_id: int) -> list[str]:
     return list(dict.fromkeys(genres + categories))
 
 if __name__ == "__main__":
-    IDs, names = playersGames(76561198874317233)
-    populateDatabaseForPlayer(76561198874317233)
+    populateDatabaseForPlayer(76561199073816440)
