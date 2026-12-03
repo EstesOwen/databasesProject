@@ -5,13 +5,13 @@ import queue
 import sqlite3
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 import json
 
 from PIL import Image, ImageTk
 import requests
 
-from database import populateDatabaseForPlayer
+from database import clear_db, get_connection, populateDatabaseForPlayer
 
 DB_PATH = Path(__file__).with_name("steam_library.db")
 ICON_URL = "https://media.steampowered.com/steamcommunity/public/images/apps/{}/{}.jpg"
@@ -43,10 +43,32 @@ class LoginFrame(ttk.Frame):
         self.button = ttk.Button(self, text="Load library", command=self.on_click)
         self.button.pack()
 
+        self.clear_button = ttk.Button(self, text="Clear database", command=self.on_clear)
+        self.clear_button.pack(pady=(6, 0))
+
         self.status = ttk.Label(self)
         self.status.pack(pady=6)
 
         self.entry.bind("<Return>", lambda event: self.button.invoke())
+
+    def on_clear(self):
+        if not messagebox.askyesno(
+            "Clear database",
+            "Delete all stored data for every user? This can't be undone.",
+            icon="warning",
+            default="no",
+        ):
+            return
+        try:
+            conn = get_connection()
+            try:
+                clear_db(conn)
+            finally:
+                conn.close()
+        except sqlite3.Error as e:
+            self.status.config(text=f"Couldn't clear the database: {e}")
+        else:
+            self.status.config(text="Database cleared.")
 
     def on_click(self):
         text = self.entry.get().strip()
@@ -55,6 +77,7 @@ class LoginFrame(ttk.Frame):
             return
 
         self.button.state(["disabled"])  # prevents a second sync
+        self.clear_button.state(["disabled"])  # no clearing during a sync
         self.status.config(text="Syncing... this can take several minutes.")
         threading.Thread(target=self.sync, args=(int(text),), daemon=True).start()
         self.after(100, self.check_result, int(text))
@@ -75,6 +98,7 @@ class LoginFrame(ttk.Frame):
             self.on_success(steam_id)
         else:
             self.button.state(["!disabled"])
+            self.clear_button.state(["!disabled"])
             self.status.config(text="Couldn't load that library. Is the profile public?")
 
 class LibraryWindow:
