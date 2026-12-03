@@ -376,26 +376,38 @@ def clear_db(conn: sqlite3.Connection) -> None:
 def populateDatabaseForPlayer(playerID):
     if not API_KEY:
         raise RuntimeError("Set STEAM_API_KEY first.")
-    
     conn = get_connection()
-    clear_db(conn)
+    #clear_db(conn) # comment this out
+
+    IDrows = conn.execute(
+            """
+            SELECT app_id
+            FROM game
+            """
+        ).fetchall()
+    cachedGames = []
+    for row in IDrows:
+        cachedGames.append(row[0])
+
     playerGameIDs, _ = playersGames(playerID)
     for gameID in playerGameIDs:
-        try:
-            sync_user_game(conn, steam_id=playerID, app_id=gameID)
-            row = conn.execute(
-                """
-                SELECT g.title, ul.playtime, ul.playtime_2weeks, ul.comp_percent, ul.last_played
-                FROM user_library ul
-                JOIN game g ON g.app_id = ul.app_id
-                WHERE ul.steam_id = ? AND ul.app_id = ?
-                """,
-                (playerID, gameID),
-            ).fetchone()
-            print("Stored row:", row)
-
-        except requests.RequestException as e:
-            print(f"error with appid {gameID}\nError: {type(e).__name__}")
+        if(gameID in cachedGames):
+            print(f"Skipping game {gameID}")
+        else:
+            try:
+                sync_user_game(conn, steam_id=playerID, app_id=gameID)
+                row = conn.execute(
+                    """
+                    SELECT g.title, ul.playtime, ul.playtime_2weeks, ul.comp_percent, ul.last_played
+                    FROM user_library ul
+                    JOIN game g ON g.app_id = ul.app_id
+                    WHERE ul.steam_id = ? AND ul.app_id = ?
+                    """,
+                    (playerID, gameID),
+                ).fetchone()
+                print("Stored row:", row)
+            except requests.RequestException as e:
+                print(f"error with appid {gameID}\nError: {type(e).__name__}")
     conn.close()
     return bool(playerGameIDs)  # True if there were games to sync
 
@@ -457,3 +469,4 @@ def fetch_popular_user_tags(app_id: int, limit: int = 10) -> list[str]:
 
 if __name__ == "__main__":
     populateDatabaseForPlayer(76561198874317233)
+    #populateDatabaseForPlayer(76561199073816440)
