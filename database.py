@@ -10,8 +10,9 @@ API_KEY = os.getenv("STEAM_API_KEY")
 BASE_URL = "https://api.steampowered.com"
 DB_PATH = Path(__file__).with_name("steam_library.db")
 
-if os.path.exists(DB_PATH):
-    os.remove(DB_PATH)
+
+#if os.path.exists(DB_PATH):
+#    os.remove(DB_PATH)
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -111,7 +112,6 @@ def fetch_owned_game(steam_id: int, app_id: int) -> dict | None:
     games = resp.json().get("response", {}).get("games", [])
     return next((g for g in games if int(g.get("appid", -1)) == int(app_id)), None)
 
-
 def fetch_game_schema_achievements(app_id: int) -> list[dict]:
     resp = requests.get(
         f"{BASE_URL}/ISteamUserStats/GetSchemaForGame/v2/",
@@ -127,7 +127,6 @@ def fetch_game_schema_achievements(app_id: int) -> list[dict]:
         .get("availableGameStats", {})
         .get("achievements", [])
     )
-
 
 def fetch_player_achievements(steam_id: int, app_id: int) -> list[dict]:
     resp = requests.get(
@@ -159,10 +158,6 @@ def sync_user_game(conn: sqlite3.Connection, steam_id: int, app_id: int) -> None
     publishers = None
     release_date = None
     app_type = None
-<<<<<<< HEAD
-=======
-    dlc_ids = None
->>>>>>> cda945a5867f0763dfc4701fedd9a83f25b7604b
 
     if game_store_info:
         developers = ", ".join(game_store_info.get("developers", [])) or None
@@ -398,9 +393,11 @@ def populateDatabaseForPlayer(playerID):
                 (playerID, gameID),
             ).fetchone()
             print("Stored row:", row)
+
         except requests.RequestException as e:
-            print(f"error with appid {gameID}\nError: {e}")
+            print(f"error with appid {gameID}\nError: {type(e).__name__}")
     conn.close()
+    return bool(playerGameIDs)  # True if there were games to sync
 
 def checkOneGame(playerID, gameID):
     if not API_KEY:
@@ -459,8 +456,4 @@ def fetch_popular_user_tags(app_id: int, limit: int = 10) -> list[str]:
 
 
 if __name__ == "__main__":
-<<<<<<< HEAD
     populateDatabaseForPlayer(76561198874317233)
-=======
-    populateDatabaseForPlayer(76561199073816440)
->>>>>>> cda945a5867f0763dfc4701fedd9a83f25b7604b
