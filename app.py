@@ -1,51 +1,255 @@
-import os
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from pathlib import Path
+import queue
 import sqlite3
-from flask import Flask, g
+import threading
+import tkinter as tk
+from tkinter import ttk
+import json
 
-app = Flask(__name__)
-DATABASE = os.path.join(os.path.dirname(__file__), "app.db")
-SCHEMA = os.path.join(os.path.dirname(__file__), "schema.sql")
+from PIL import Image, ImageTk
+import requests
+
+from database import populateDatabaseForPlayer
+
+DB_PATH = Path(__file__).with_name("steam_library.db")
+ICON_URL = "https://media.steampowered.com/steamcommunity/public/images/apps/{}/{}.jpg"
+
+def load_games(steam_id: int) -> list[dict]:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("""
+        SELECT g.app_id, g.image_icon, g.title, ul.playtime, ul.comp_percent
+        FROM user_library ul
+        JOIN game g ON g.app_id = ul.app_id
+        WHERE ul.steam_id = ?
+        ORDER BY ul.playtime DESC
+    """, (steam_id,)).fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+# ---------------------------------------------------------------- Tkinter (window)
+class LoginFrame(ttk.Frame):
+    def __init__(self, root, on_success):
+        super().__init__(root, padding=20)
+        self.on_success = on_success
+        self.results = queue.Queue()
+
+        ttk.Label(self, text="SteamID64:").pack()
+        self.entry = ttk.Entry(self, width=30)
+        self.entry.pack(pady=6)
+
+        self.button = ttk.Button(self, text="Load library", command=self.on_click)
+        self.button.pack()
+
+        self.status = ttk.Label(self)
+        self.status.pack(pady=6)
+
+        self.entry.bind("<Return>", lambda event: self.button.invoke())
+
+    def on_click(self):
+        text = self.entry.get().strip()
+        if not (len(text) == 17 and text.isascii() and text.isdigit()):
+            self.status.config(text="Enter a 17-digit SteamID64.")
+            return
+
+        self.button.state(["disabled"])  # prevents a second sync
+        self.status.config(text="Syncing... this can take several minutes.")
+        threading.Thread(target=self.sync, args=(int(text),), daemon=True).start()
+        self.after(100, self.check_result, int(text))
+
+    def sync(self, steam_id):
+        """Background thread: no widget calls here."""
+        try:
+            self.results.put(populateDatabaseForPlayer(steam_id))
+        except Exception as e:
+            print("Sync failed:", type(e).__name__)
+            self.results.put(False)
+
+    def check_result(self, steam_id):
+        """Main thread: waits for the sync to finish."""
+        if self.results.empty():
+            self.after(100, self.check_result, steam_id)
+        elif self.results.get():
+            self.on_success(steam_id)
+        else:
+            self.button.state(["!disabled"])
+            self.status.config(text="Couldn't load that library. Is the profile public?")
+
+class LibraryWindow:
+    
+    def __init__(self, root: tk.Tk, steam_id: int):
+        self.root = root
+        self.steam_id = steam_id
+        self.games = load_games(steam_id)
+        self.icons = {}  # keeps references so Tkinter doesn't discard images
+        self.downloads = queue.Queue()
+
+        root.title("My Steam Library")
+        root.geometry("700x500")
+
+        top = ttk.Frame(root, padding=8)
+        top.pack(fill="x")
+        ttk.Label(top, text="Search:").pack(side="left")
+        self.search = tk.StringVar()
+        self.search.trace_add("write", lambda *_: self.show_games())
+        entry = ttk.Entry(top, textvariable=self.search, width=40)
+        entry.pack(side="left", padx=6)
+        entry.focus()
+        self.count = ttk.Label(top)
+        self.count.pack(side="right")
+
+        ttk.Style().configure("Treeview", rowheight=36)
+        body = ttk.Frame(root)
+        body.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(body, columns=("title", "hours", "achievements"))
+        self.tree.heading("#0", text="Icon")
+        self.tree.column("#0", width=70, stretch=False)
+        self.tree.heading("title", text="Game")
+        self.tree.column("title", width=380)
+        self.tree.heading("hours", text="Hours")
+        self.tree.column("hours", width=90, anchor="e")
+        self.tree.heading("achievements", text="Achievements")
+        self.tree.column("achievements", width=110, anchor="e")
+        scrollbar = ttk.Scrollbar(body, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+
+        self.tree.bind("<ButtonRelease-1>", self.show_details)
+
+        self.show_games()
+
+        # Download icons in the background so the window stays responsive
+        self.pool = ThreadPoolExecutor(max_workers=8)
+        for game in self.games:
+            if game["image_icon"]:
+                self.pool.submit(self.download_icon, game["app_id"], game["image_icon"])
+        self.add_downloaded_icons()
 
 
-def get_db():
-    if "db" not in g:
-        g.db = sqlite3.connect(DATABASE)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON;")
-    return g.db
+    def show_games(self):
+        query = self.search.get().strip().lower()
+        self.tree.delete(*self.tree.get_children())
+        for game in self.games:
+            title = game["title"] or ""
+            if query not in title.lower():
+                continue
+            percent = game["comp_percent"]
+            options = {}
+            if game["app_id"] in self.icons:
+                options["image"] = self.icons[game["app_id"]]
+            self.tree.insert(
+                "", "end", iid=str(game["app_id"]),
+                values=(
+                    title,
+                    f"{(game['playtime'] or 0) / 60:.1f}",
+                    "-" if percent is None else f"{percent}%",
+                ),
+                **options,
+            )
+        self.count.config(text=f"{len(self.tree.get_children())} games")
 
+    def show_details(self, event):
+        """Open a window with everything stored about the clicked game."""
+        app_id = self.tree.identify_row(event.y)
+        if not app_id:  # clicked a heading or empty space
+            return
 
-@app.teardown_appcontext
-def close_db(exception):
-    db = g.pop("db", None)
-    if db is not None:
-        db.close()
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        game = conn.execute("""
+            SELECT g.*, ul.playtime, ul.playtime_2weeks, ul.comp_percent, ul.last_played
+            FROM user_library ul
+            JOIN game g ON g.app_id = ul.app_id
+            WHERE ul.steam_id = ? AND ul.app_id = ?
+        """, (self.steam_id, int(app_id))).fetchone()
+        achievements = conn.execute("""
+            SELECT a.name, a.description, ua.unlocked, ua.unlock_time
+            FROM user_achievements ua
+            JOIN achievement a
+              ON a.app_id = ua.app_id AND a.achievement_id = ua.achievement_id
+            WHERE ua.steam_id = ? AND ua.app_id = ?
+            ORDER BY ua.unlocked DESC, a.name
+        """, (self.steam_id, int(app_id))).fetchall()
+        conn.close()
+        if game is None:
+            return
 
+        popup = tk.Toplevel(self.root)
+        popup.title(game["title"])
+        popup.geometry("800x550")
 
-def init_db():
-    with sqlite3.connect(DATABASE) as conn:
-        with open(SCHEMA, "r", encoding="utf-8") as f:
-            conn.executescript(f.read())
+        percent = game["comp_percent"]
+        details = [
+            ("App ID", game["app_id"]),
+            ("Type", game["app_type"]),
+            ("Developer", game["developer"]),
+            ("Publisher", game["publisher"]),
+            ("Release date", game["release_date"]),
+            ("Tags", ", ".join(json.loads(game["tags"] or "[]"))),
+            ("Hours played", f"{(game['playtime'] or 0) / 60:.1f}"),
+            ("Hours, last 2 weeks", f"{(game['playtime_2weeks'] or 0) / 60:.1f}"),
+            ("Last played (UTC)", (game["last_played"] or "")[:10]),
+            ("Completion", None if percent is None else f"{percent}%"),
+        ]
 
+        info = ttk.Frame(popup, padding=10)
+        info.pack(fill="x")
+        for row, (label, value) in enumerate(details):
+            ttk.Label(info, text=f"{label}:").grid(row=row, column=0, sticky="nw", padx=(0, 10))
+            ttk.Label(info, text="-" if value in (None, "") else value,
+                      wraplength=600).grid(row=row, column=1, sticky="w")
 
-@app.route("/")
-def index():
-    db = get_db()
-    version = db.execute("SELECT sqlite_version() AS v").fetchone()["v"]
-    tables = [
-        row["name"]
-        for row in db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-        ).fetchall()
-    ]
-    return (
-        f"<h1>Flask + SQLite is running!</h1>"
-        f"<p>SQLite version: {version}</p>"
-        f"<p>Tables in app.db: {', '.join(tables) if tables else '(none)'}</p>"
-    )
+        if not achievements:
+            ttk.Label(popup, text="No achievements stored for this game.", padding=10).pack()
+            return
+
+        body = ttk.Frame(popup, padding=(10, 0, 10, 10))
+        body.pack(fill="both", expand=True)
+        table = ttk.Treeview(body, columns=("name", "description", "unlocked"), show="headings")
+        for column, heading, width in (("name", "Achievement", 200),
+                                       ("description", "Description", 440),
+                                       ("unlocked", "Unlocked", 100)):
+            table.heading(column, text=heading)
+            table.column(column, width=width)
+        for a in achievements:
+            unlocked = (a["unlock_time"] or "Yes")[:10] if a["unlocked"] else "No"
+            table.insert("", "end", values=(a["name"], a["description"] or "", unlocked))
+        scrollbar = ttk.Scrollbar(body, command=table.yview)
+        table.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        table.pack(side="left", fill="both", expand=True)
+
+    def download_icon(self, app_id, icon_hash):
+        """Runs in a background thread: no Tkinter calls in here."""
+        try:
+            resp = requests.get(ICON_URL.format(app_id, icon_hash), timeout=10)
+            resp.raise_for_status()
+            image = Image.open(BytesIO(resp.content)).convert("RGB").resize((32, 32))
+            self.downloads.put((app_id, image))
+        except (requests.RequestException, OSError):
+            pass  # leave this game without an icon
+
+    def add_downloaded_icons(self):
+        """Runs on the main thread, checking for finished downloads."""
+        while not self.downloads.empty():
+            app_id, image = self.downloads.get()
+            self.icons[app_id] = ImageTk.PhotoImage(image)
+            # A row can be missing if the search has filtered it out
+            if self.tree.exists(str(app_id)):
+                self.tree.item(str(app_id), image=self.icons[app_id])
+        self.root.after(100, self.add_downloaded_icons)
 
 
 if __name__ == "__main__":
-    if not os.path.exists(DATABASE):
-        init_db()
-    app.run(debug=True)
+    root = tk.Tk()
+
+    def show_library(steam_id):
+        login.destroy()
+        LibraryWindow(root, steam_id)
+
+    login = LoginFrame(root, show_library)
+    login.pack()
+    root.mainloop()
