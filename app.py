@@ -8,13 +8,26 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 import json
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 import requests
 
-from database import clear_db, get_connection, populateDatabaseForPlayer
+from database import clear_db, removeUserGame, get_connection, populateDatabaseForPlayer
 
 DB_PATH = Path(__file__).with_name("steam_library.db")
 ICON_URL = "https://media.steampowered.com/steamcommunity/public/images/apps/{}/{}.jpg"
+DELETE_WIDTH = 24  # width in pixels of the red X button in each row
+
+
+def make_row_image(icon=None):
+    """Draw the delete button, with the game's icon (if any) to its right."""
+    image = Image.new("RGBA", (DELETE_WIDTH + 40, 32), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((2, 6, 21, 25), fill=(200, 50, 50, 255))
+    draw.line((7, 11, 16, 20), fill="white", width=2)
+    draw.line((16, 11, 7, 20), fill="white", width=2)
+    if icon is not None:
+        image.paste(icon, (DELETE_WIDTH + 8, 0))
+    return image
 
 def load_games(steam_id: int) -> list[dict]:
     conn = sqlite3.connect(DB_PATH)
@@ -109,6 +122,7 @@ class LibraryWindow:
         self.games = load_games(steam_id)
         self.icons = {}  # keeps references so Tkinter doesn't discard images
         self.downloads = queue.Queue()
+        self.blank_image = ImageTk.PhotoImage(make_row_image())  # until an icon loads
 
         root.title("My Steam Library")
         root.geometry("700x500")
@@ -139,7 +153,7 @@ class LibraryWindow:
         body.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(body, columns=("title", "hours", "achievements"))
         self.tree.heading("#0", text="Icon")
-        self.tree.column("#0", width=70, stretch=False)
+        self.tree.column("#0", width=100, stretch=False)
         self.tree.heading("title", text="Game")
         self.tree.column("title", width=380)
         self.tree.heading("hours", text="Hours")
@@ -151,7 +165,7 @@ class LibraryWindow:
         scrollbar.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
 
-        self.tree.bind("<ButtonRelease-1>", self.show_details)
+        self.tree.bind("<ButtonRelease-1>", self.on_row_click)
 
         self.show_games()
 
@@ -177,9 +191,6 @@ class LibraryWindow:
             if query not in title.lower():
                 continue
             percent = game["comp_percent"]
-            options = {}
-            if game["app_id"] in self.icons:
-                options["image"] = self.icons[game["app_id"]]
             self.tree.insert(
                 "", "end", iid=str(game["app_id"]),
                 values=(
@@ -187,16 +198,32 @@ class LibraryWindow:
                     f"{(game['playtime'] or 0) / 60:.1f}",
                     "-" if percent is None else f"{percent}%",
                 ),
-                **options,
+                image=self.icons.get(game["app_id"], self.blank_image),
             )
         self.count.config(text=f"{len(self.tree.get_children())} games")
 
-    def show_details(self, event):
-        """Open a window with everything stored about the clicked game."""
+    def on_row_click(self, event):
+        """Delete if the red X was clicked, otherwise show the game's details."""
         app_id = self.tree.identify_row(event.y)
         if not app_id:  # clicked a heading or empty space
             return
 
+        def on_image(x):
+            return "image" in str(self.tree.identify_element(x, event.y))
+
+        if on_image(event.x):
+            left = event.x  # walk left to find where the image starts
+            while left > 0 and on_image(left - 1):
+                left -= 1
+            if event.x - left < DELETE_WIDTH:
+                game = next(g for g in self.games if g["app_id"] == int(app_id))
+                self.on_delete(game["app_id"], game["title"])
+                return
+
+        self.show_details(app_id)
+
+    def show_details(self, app_id):
+        """Open a window with everything stored about a game."""
         conn = sqlite3.connect(DB_PATH)
         conn.row_factory = sqlite3.Row
         game = conn.execute("""
@@ -262,6 +289,24 @@ class LibraryWindow:
         scrollbar.pack(side="right", fill="y")
         table.pack(side="left", fill="both", expand=True)
 
+    def on_delete(self, app_id, title):
+        """Delete a game from the database, then remove its row."""
+        if not messagebox.askyesno(
+            "Delete game",
+            f"Delete {title} from the database?",
+            icon="warning",
+            default="no",
+            parent=self.frame,
+        ):
+            return
+        try:
+            removeUserGame(self.steam_id, app_id)
+        except sqlite3.Error as e:
+            messagebox.showerror("Delete failed", str(e), parent=self.frame)
+            return
+        self.games = [g for g in self.games if g["app_id"] != app_id]
+        self.show_games()
+
     def download_icon(self, app_id, icon_hash):
         """Runs in a background thread: no Tkinter calls in here."""
         try:
@@ -276,7 +321,7 @@ class LibraryWindow:
         """Runs on the main thread, checking for finished downloads."""
         while not self.downloads.empty():
             app_id, image = self.downloads.get()
-            self.icons[app_id] = ImageTk.PhotoImage(image)
+            self.icons[app_id] = ImageTk.PhotoImage(make_row_image(image))
             # A row can be missing if the search has filtered it out
             if self.tree.exists(str(app_id)):
                 self.tree.item(str(app_id), image=self.icons[app_id])
