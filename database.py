@@ -159,6 +159,10 @@ def sync_user_game(conn: sqlite3.Connection, steam_id: int, app_id: int) -> None
     publishers = None
     release_date = None
     app_type = None
+<<<<<<< HEAD
+=======
+    dlc_ids = None
+>>>>>>> cda945a5867f0763dfc4701fedd9a83f25b7604b
 
     if game_store_info:
         developers = ", ".join(game_store_info.get("developers", [])) or None
@@ -455,4 +459,8 @@ def fetch_popular_user_tags(app_id: int, limit: int = 10) -> list[str]:
 
 
 if __name__ == "__main__":
+<<<<<<< HEAD
     populateDatabaseForPlayer(76561198874317233)
+=======
+    populateDatabaseForPlayer(76561199073816440)
+>>>>>>> cda945a5867f0763dfc4701fedd9a83f25b7604b
