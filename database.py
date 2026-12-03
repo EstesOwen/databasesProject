@@ -5,6 +5,7 @@ import sqlite3
 import requests
 import json
 
+STORE_BASE_URL = "https://store.steampowered.com/api"
 API_KEY = os.getenv("STEAM_API_KEY")
 BASE_URL = "https://api.steampowered.com"
 DB_PATH = Path(__file__).with_name("steam_library.db")
@@ -167,9 +168,20 @@ def sync_user_game(conn: sqlite3.Connection, steam_id: int, app_id: int) -> None
 
     player = fetch_player(steam_id) or {}
     game_info = fetch_owned_game(steam_id, app_id)
+    game_store_info = fetch_store_app_details(app_id)
     if not game_info:
         print(f"AppID {app_id} not found in owned games for {steam_id}.")
         return
+
+    if game_store_info:
+        developers = ", ".join(game_store_info.get("developers", [])) or None
+        publishers = ", ".join(game_store_info.get("publishers", [])) or None
+        release_date = game_store_info.get("release_date", {}).get("date")
+        app_type = game_store_info.get("type")
+        dlc_ids = game_store_info.get("dlc", [])
+
+    tags_list = fetch_store_genres_and_categories(app_id)
+    tags_json = json.dumps(tags_list)  # e.g. '["Action", "Single-player"]' or '[]'
 
     schema_achs = fetch_game_schema_achievements(app_id)
     player_achs = fetch_player_achievements(steam_id, app_id)
@@ -213,15 +225,28 @@ def sync_user_game(conn: sqlite3.Connection, steam_id: int, app_id: int) -> None
                 app_id, title, developer, publisher, release_date,
                 image_icon, app_type, tags
             )
-            VALUES (?, ?, NULL, NULL, NULL, ?, 'game', '[]')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(app_id) DO UPDATE SET
-                title      = COALESCE(excluded.title, game.title),
-                image_icon = COALESCE(excluded.image_icon, game.image_icon)
+                title        = COALESCE(excluded.title, game.title),
+                developer    = COALESCE(excluded.developer, game.developer),
+                publisher    = COALESCE(excluded.publisher, game.publisher),
+                release_date = COALESCE(excluded.release_date, game.release_date),
+                image_icon   = COALESCE(excluded.image_icon, game.image_icon),
+                app_type     = COALESCE(excluded.app_type, game.app_type),
+                tags         = CASE
+                                WHEN excluded.tags != '[]' THEN excluded.tags
+                                ELSE game.tags
+                            END
             """,
             (
                 app_id,
                 game_info.get("name", f"AppID {app_id}"),
+                developers,
+                publishers,
+                release_date,
                 game_info.get("img_icon_url"),
+                app_type or "game",
+                tags_json,
             ),
         )
 
@@ -358,9 +383,42 @@ def populateDatabaseForPlayer(playerID):
             print(f"error with appid {gameID}")
     conn.close()
 
+def fetch_store_app_details(app_id: int, country_code: str = "us", language: str = "english") -> dict | None:
+    app_id = int(app_id)
+    resp = requests.get(
+        f"{STORE_BASE_URL}/appdetails",
+        params={"appids": app_id, "cc": country_code, "l": language},
+        timeout=10,
+    )
+
+    resp.raise_for_status()
+
+    payload = resp.json().get(str(app_id), {})
+    if not payload.get("success"):
+        return None
+    return payload.get("data")
+
+def fetch_store_genres_and_categories(app_id: int) -> list[str]:
+    resp = requests.get(
+        "https://store.steampowered.com/api/appdetails",
+        params={"appids": int(app_id)},
+        timeout=10,
+    )
+    resp.raise_for_status()
+
+    payload = resp.json().get(str(int(app_id)), {})
+    if not payload.get("success"):
+        return []
+
+    data = payload.get("data", {})
+    genres = [g.get("description") for g in data.get("genres", []) if g.get("description")]
+    categories = [
+        c.get("description") for c in data.get("categories", []) if c.get("description")
+    ]
+
+    # Combine without duplicates while preserving order
+    return list(dict.fromkeys(genres + categories))
+
 if __name__ == "__main__":
-    IDs, names = playersGames(76561199073816440)
-    for game in zip(names,IDs):
-        if(game[1] in [1966720, 2868840]):
-            print(game[0])
-    #populateDatabaseForPlayer(76561199073816440)
+    IDs, names = playersGames(76561198874317233)
+    populateDatabaseForPlayer(76561198874317233)
