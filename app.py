@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 import queue
@@ -11,7 +12,7 @@ import json
 from PIL import Image, ImageDraw, ImageTk
 import requests
 
-from database import clear_db, removeUserGame, get_connection, populateDatabaseForPlayer
+from database import clear_db, removeUserGame, get_connection, markAchievementCompleted, populateDatabaseForPlayer
 
 DB_PATH = Path(__file__).with_name("steam_library.db")
 ICON_URL = "https://media.steampowered.com/steamcommunity/public/images/apps/{}/{}.jpg"
@@ -41,6 +42,39 @@ def load_games(steam_id: int) -> list[dict]:
     """, (steam_id,)).fetchall()
     conn.close()
     return [dict(row) for row in rows]
+
+MAX_QUERY_ROWS = 500
+
+
+def run_query(sql: str) -> tuple[list[str], list[tuple]]:
+    """Run one SQL statement on a read-only connection."""
+    conn = sqlite3.connect(f"{DB_PATH.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        cursor = conn.execute(sql)
+        columns = [d[0] for d in cursor.description or []]
+        return columns, cursor.fetchmany(MAX_QUERY_ROWS)
+    finally:
+        conn.close()
+
+
+def update_completion(steam_id: int, app_id: int):
+    """Recalculate, save and return a game's completion percentage."""
+    conn = get_connection()
+    try:
+        with conn:
+            percent = conn.execute("""
+                SELECT ROUND(100.0 * SUM(unlocked) / COUNT(*), 2)
+                FROM user_achievements
+                WHERE steam_id = ? AND app_id = ?
+            """, (steam_id, app_id)).fetchone()[0]
+            conn.execute(
+                "UPDATE user_library SET comp_percent = ? WHERE steam_id = ? AND app_id = ?",
+                (percent, steam_id, app_id),
+            )
+    finally:
+        conn.close()
+    return percent
+
 
 # ---------------------------------------------------------------- Tkinter (window)
 class LoginFrame(ttk.Frame):
@@ -145,6 +179,7 @@ class LibraryWindow:
         entry = ttk.Entry(top, textvariable=self.search, width=40)
         entry.pack(side="left", padx=6)
         entry.focus()
+        ttk.Button(top, text="SQL query", command=self.open_query_window).pack(side="left")
         self.count = ttk.Label(top)
         self.count.pack(side="right")
 
@@ -202,6 +237,54 @@ class LibraryWindow:
             )
         self.count.config(text=f"{len(self.tree.get_children())} games")
 
+    def open_query_window(self):
+        popup = tk.Toplevel(self.frame)
+        popup.title("SQL query (read-only)")
+        popup.geometry("800x500")
+
+        box = tk.Text(popup, height=6, font=("Consolas", 11))
+        box.pack(fill="x", padx=10, pady=(10, 6))
+        box.insert("1.0", "SELECT title, app_type, developer FROM game LIMIT 20;")
+        box.focus()
+
+        bar = ttk.Frame(popup)
+        bar.pack(fill="x", padx=10)
+        status = ttk.Label(popup, wraplength=770, padding=(10, 4))
+
+        body = ttk.Frame(popup)
+        table = ttk.Treeview(body, show="headings")
+        y_scroll = ttk.Scrollbar(body, orient="vertical", command=table.yview)
+        x_scroll = ttk.Scrollbar(body, orient="horizontal", command=table.xview)
+        table.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+
+        def run(event=None):
+            table.delete(*table.get_children())
+            table["columns"] = ()
+            try:
+                columns, rows = run_query(box.get("1.0", "end").strip())
+            except (sqlite3.Error, sqlite3.Warning) as e:
+                status.config(text=f"Error: {e}")
+                return "break"
+            ids = [f"c{i}" for i in range(len(columns))]  # safe even if names repeat
+            table["columns"] = ids
+            for column_id, name in zip(ids, columns):
+                table.heading(column_id, text=name)
+                table.column(column_id, width=150, stretch=False)
+            for row in rows:
+                table.insert("", "end", values=["NULL" if v is None else v for v in row])
+            limit = " (limit reached)" if len(rows) == MAX_QUERY_ROWS else ""
+            status.config(text=f"{len(rows)} rows{limit}")
+            return "break"  # stops Ctrl+Enter from adding a new line
+
+        ttk.Button(bar, text="Run (Ctrl+Enter)", command=run).pack(side="left")
+        box.bind("<Control-Return>", run)
+
+        status.pack(fill="x")
+        body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        y_scroll.pack(side="right", fill="y")
+        x_scroll.pack(side="bottom", fill="x")
+        table.pack(side="left", fill="both", expand=True)
+
     def on_row_click(self, event):
         """Delete if the red X was clicked, otherwise show the game's details."""
         app_id = self.tree.identify_row(event.y)
@@ -233,7 +316,7 @@ class LibraryWindow:
             WHERE ul.steam_id = ? AND ul.app_id = ?
         """, (self.steam_id, int(app_id))).fetchone()
         achievements = conn.execute("""
-            SELECT a.name, a.description, ua.unlocked, ua.unlock_time
+            SELECT a.achievement_id, a.name, a.description, ua.unlocked, ua.unlock_time
             FROM user_achievements ua
             JOIN achievement a
               ON a.app_id = ua.app_id AND a.achievement_id = ua.achievement_id
@@ -264,10 +347,12 @@ class LibraryWindow:
 
         info = ttk.Frame(popup, padding=10)
         info.pack(fill="x")
+        value_labels = {}
         for row, (label, value) in enumerate(details):
             ttk.Label(info, text=f"{label}:").grid(row=row, column=0, sticky="nw", padx=(0, 10))
-            ttk.Label(info, text="-" if value in (None, "") else value,
-                      wraplength=600).grid(row=row, column=1, sticky="w")
+            value_labels[label] = ttk.Label(info, text="-" if value in (None, "") else value,
+                                            wraplength=600)
+            value_labels[label].grid(row=row, column=1, sticky="w")
 
         if not achievements:
             ttk.Label(popup, text="No achievements stored for this game.", padding=10).pack()
@@ -281,9 +366,44 @@ class LibraryWindow:
                                        ("unlocked", "Unlocked", 100)):
             table.heading(column, text=heading)
             table.column(column, width=width)
+        def checkbox(unlocked, unlock_time):
+            return f"\u2611 {(unlock_time or '')[:10]}" if unlocked else "\u2610"
+
+        # Row ID -> [achievement ID, is it unlocked]
+        state = {}
         for a in achievements:
-            unlocked = (a["unlock_time"] or "Yes")[:10] if a["unlocked"] else "No"
-            table.insert("", "end", values=(a["name"], a["description"] or "", unlocked))
+            row_id = table.insert("", "end", values=(
+                a["name"], a["description"] or "", checkbox(a["unlocked"], a["unlock_time"])))
+            state[row_id] = [a["achievement_id"], bool(a["unlocked"])]
+
+        def mark_complete(event):
+            row_id = table.identify_row(event.y)
+            # "#3" is the Unlocked column
+            if not row_id or table.identify_column(event.x) != "#3":
+                return
+            achievement_id, unlocked = state[row_id]
+            if unlocked:  # already complete; there's no function to undo it
+                return
+            try:
+                markAchievementCompleted(self.steam_id, int(app_id), achievement_id)
+                percent = update_completion(self.steam_id, int(app_id))
+            except sqlite3.Error as e:
+                messagebox.showerror("Save failed", str(e), parent=popup)
+                return
+            state[row_id][1] = True
+            today = datetime.now(timezone.utc).isoformat()
+            table.set(row_id, "unlocked", checkbox(True, today))
+
+            # Update the percentage here and on the search page
+            text = "-" if percent is None else f"{percent}%"
+            value_labels["Completion"].config(text=text)
+            for g in self.games:
+                if g["app_id"] == int(app_id):
+                    g["comp_percent"] = percent
+            if self.tree.exists(str(app_id)):
+                self.tree.set(str(app_id), "achievements", text)
+
+        table.bind("<ButtonRelease-1>", mark_complete)
         scrollbar = ttk.Scrollbar(body, command=table.yview)
         table.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
