@@ -477,12 +477,36 @@ def removeUserGame(steamID, appID):
     finally:
         conn.close()
 
+def markAchievementCompleted(steamID, appID, achievementID):
+    conn = get_connection()
+    try:
+        with conn:
+            conn.execute(
+                """
+                UPDATE user_achievements
+                SET unlocked = 1,
+                    unlock_time = ?
+                WHERE steam_id = ? AND app_id = ? AND achievement_id = ?
+                """,
+                (
+                    datetime.now(timezone.utc).isoformat(),
+                    int(steamID),
+                    int(appID),
+                    str(achievementID),
+                ),
+            )
+    finally:
+        conn.close()
 
 if __name__ == "__main__":
-    # isaac's: 76561199234195086
+    # 76561199484614946
+    # 76561199073816440
     #populateDatabaseForPlayer(76561198874317233)
     conn = get_connection()
-    clear_db(conn)
-    conn.close()
-    populateDatabaseForPlayer(76561199234195086)
-    removeUserGame(76561199234195086, 730) # should delete CS2
+    try:
+        with conn:
+            clear_db(conn)
+    finally:
+        conn.close()
+    populateDatabaseForPlayer(76561199073816440)
+    markAchievementCompleted(76561199073816440, 400, "PORTAL_BEAT_GAME")
